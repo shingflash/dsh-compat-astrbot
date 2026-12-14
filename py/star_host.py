@@ -41,6 +41,22 @@ class MessageResult:
         return self.text
 
 
+class _MessageObj:
+    """Stand-in for AstrBot's AstrBotMessage (event.message_obj): plugins read
+    message_obj.group_id / .message / .sender directly."""
+
+    def __init__(self, message_str: str, sender_id: str, group_id: str):
+        self.message_str = message_str
+        self.message = [Plain(message_str)] if message_str else []
+        self.group_id = group_id or None
+        self.sender = types.SimpleNamespace(user_id=sender_id or "0",
+                                            nickname=sender_id or "local")
+        self.self_id = "dsh-compat"
+        self.message_id = ""
+        self.raw_message = None
+        self.type = "group" if group_id else "private"
+
+
 class AstrMessageEvent:
     def __init__(self, message_str: str = "", sender_id: str = "",
                  group_id: str = "", admin: bool = False):
@@ -48,7 +64,16 @@ class AstrMessageEvent:
         self.sender_id = sender_id
         self.group_id = group_id
         self.unified_msg_origin = f"local:{sender_id or '0'}"
+        self.message_obj = _MessageObj(message_str, sender_id, group_id)
         self._admin = bool(admin)
+        self._extras: dict = {}
+        # outbound messages: there is no chat transport behind the host, so send()
+        # records what the plugin tried to push instead of delivering it.
+        self.sent: list = []
+
+    async def send(self, message) -> None:
+        self.sent.append(str(message))
+        LOG.info("event.send (captured, not delivered): %s", str(message)[:200])
 
     def plain_result(self, text: str) -> MessageResult:
         return MessageResult(text)
@@ -62,6 +87,18 @@ class AstrMessageEvent:
     def get_group_id(self) -> str:
         return self.group_id
 
+    def get_message_str(self) -> str:
+        return self.message_str
+
+    def get_self_id(self) -> str:
+        return self.message_obj.self_id
+
+    def get_extra(self, key: str = "", default=None):
+        return self._extras.get(key, default)
+
+    def set_extra(self, key: str, value) -> None:
+        self._extras[key] = value
+
 
 class ProviderRequest:
     def __init__(self, system_prompt: str = ""):
@@ -71,10 +108,28 @@ class ProviderRequest:
         self.conversation = None
 
 
+class _ProviderManager:
+    """Empty provider registry, shaped like AstrBot's ProviderManager.
+
+    Plugins inspect .inst_map / *_provider_insts before falling back to
+    get_provider_by_id; giving them real empty containers avoids handing out a
+    permissive _AnyCallable that fails isinstance / iteration checks.
+    """
+
+    def __init__(self):
+        self.provider_insts: list = []
+        self.embedding_provider_insts: list = []
+        self.rerank_provider_insts: list = []
+        self.stt_provider_insts: list = []
+        self.tts_provider_insts: list = []
+        self.inst_map: dict = {}
+
+
 class Context:
     def __init__(self, config: dict | None = None):
         self.config = config or {}
         self._llm_tools: list = []
+        self.provider_manager = _ProviderManager()
 
     def __getattr__(self, name: str):
         if name.startswith("__"):
@@ -87,6 +142,33 @@ class Context:
 
     def get_config(self) -> dict:
         return self.config
+
+    # Provider queries. AstrBot returns real lists / instances here; with no
+    # provider attached the honest answer is [] / None. Falling through to
+    # __getattr__ gave plugins an _AnyCallable and crashed on len() / [0].
+    def get_all_providers(self) -> list:
+        return []
+
+    def get_all_tts_providers(self) -> list:
+        return []
+
+    def get_all_stt_providers(self) -> list:
+        return []
+
+    def get_all_embedding_providers(self) -> list:
+        return []
+
+    def get_all_rerank_providers(self) -> list:
+        return []
+
+    def get_provider_by_id(self, provider_id=None, *a, **k):
+        return None
+
+    def get_using_provider(self, umo=None, *a, **k):
+        return None
+
+    async def get_using_provider_async(self, umo=None, *a, **k):
+        return None
 
 
 class _AnyCallable:
@@ -256,6 +338,20 @@ class Plain:
         return self.text
 
 
+class MessageChain(list):
+    """Stand-in for astrbot.core.message.message_event_result.MessageChain."""
+
+    def __init__(self, chain=None):
+        super().__init__(chain or [])
+
+    def __str__(self) -> str:
+        return "\n".join(str(c) for c in self)
+
+    def message(self, text: str):
+        self.append(Plain(text))
+        return self
+
+
 class MessageEventResult(list):
     """Stand-in for astrbot.api.event.MessageEventResult: a component chain that
     real plugins build with .message() / append and return from a handler."""
@@ -395,6 +491,7 @@ def _install_fake_astrbot() -> None:
     exported = {
         "AstrMessageEvent": AstrMessageEvent,
         "MessageEventResult": MessageEventResult,
+        "MessageChain": MessageChain,
         "filter": filter,
         "logger": LOG,
         "Plain": Plain,
@@ -423,6 +520,16 @@ def _install_fake_astrbot() -> None:
     core_star.star_tools = core_tools
     core.star = core_star
 
+    # astrbot.core.message.message_event_result: real MessageChain lives here
+    # (plugins import it directly for event.send(...) / manual pushes).
+    core_msg = _StubModule("astrbot.core.message")
+    mer = types.ModuleType("astrbot.core.message.message_event_result")
+    mer.MessageChain = MessageChain
+    mer.MessageEventResult = MessageEventResult
+    mer.__path__ = []
+    core_msg.message_event_result = mer
+    core.message = core_msg
+
     # astrbot.core.utils.astrbot_path: plugins call these to find their data dir.
     # Root it at the real AstrBot data dir so paths match what plugins expect.
     import os as _os
@@ -442,7 +549,8 @@ def _install_fake_astrbot() -> None:
     utils.astrbot_path = apath
     core.utils = utils
 
-    for mod in (astrbot, api, ev, star, prov, comp, allmod, core, core_star, core_tools, utils, apath):
+    for mod in (astrbot, api, ev, star, prov, comp, allmod, core, core_star, core_tools,
+                core_msg, mer, utils, apath):
         mod.__path__ = []          # make them packages, else astrbot.core fails
         sys.modules[mod.__name__] = mod
     if not any(isinstance(f, _AstrbotStubFinder) for f in sys.meta_path):
@@ -674,7 +782,11 @@ async def call_hook(inst: Star, attr: str, text: str, system_prompt: str) -> str
 
 
 def write_frame(obj: dict) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    try:
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    except UnicodeEncodeError:
+        # Last resort if stdout could not be switched to utf-8.
+        sys.stdout.write(json.dumps(obj, ensure_ascii=True) + "\n")
     sys.stdout.flush()
 
 
@@ -779,7 +891,18 @@ async def main_async(args) -> int:
     return 0
 
 
+def _force_utf8_stdio() -> None:
+    """Windows console/python default is gbk (cp936); plugin output contains
+    emoji and would raise UnicodeEncodeError mid-frame. Node reads utf-8."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main() -> int:
+    _force_utf8_stdio()
     ap = argparse.ArgumentParser()
     ap.add_argument("--plugin", required=True)
     ap.add_argument("--config", default="")

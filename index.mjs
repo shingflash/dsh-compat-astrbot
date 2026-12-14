@@ -76,7 +76,10 @@ if (init) {
   if (arg('--init-timeout')) pyArgs.push('--init-timeout', arg('--init-timeout'))
 }
 
-const child = spawn(py.cmd, pyArgs, { stdio: ['pipe', 'pipe', 'pipe'] })
+const child = spawn(py.cmd, pyArgs, {
+  stdio: ['pipe', 'pipe', 'pipe'],
+  env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+})
 
 child.stderr.on('data', (b) => {
   if (debug) process.stderr.write(b.toString())
