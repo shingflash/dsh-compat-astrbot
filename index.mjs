@@ -76,7 +76,24 @@ if (init) {
   if (arg('--init-timeout')) pyArgs.push('--init-timeout', arg('--init-timeout'))
 }
 
+/** cwd for the plugin process: plugins resolve './data/...' at runtime, which
+ *  must land on the real AstrBot root, not this repo. Explicit --cwd or
+ *  DSH_COMPAT_CWD wins; otherwise a plugin under <root>/data/plugins/<name>
+ *  infers root = dirname(dirname(dirname(pluginDir))). */
+function pickCwd() {
+  const explicit = arg('--cwd') || process.env.DSH_COMPAT_CWD
+  if (explicit) return resolve(explicit)
+  const p = resolve(pluginDir)
+  const parent = dirname(p)
+  const grand = dirname(parent)
+  if (parent.split(/[\\/]/).pop() === 'plugins' && grand) return dirname(grand)
+  return process.cwd()
+}
+const cwd = pickCwd()
+if (debug) process.stderr.write(`[index] cwd = ${cwd}\n`)
+
 const child = spawn(py.cmd, pyArgs, {
+  cwd,
   stdio: ['pipe', 'pipe', 'pipe'],
   env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
 })
