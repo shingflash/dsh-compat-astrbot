@@ -109,27 +109,231 @@ class ProviderRequest:
 
 
 class _ProviderManager:
-    """Empty provider registry, shaped like AstrBot's ProviderManager.
+    """Provider registry shaped like AstrBot's ProviderManager.
 
+    Filled from DSH_COMPAT_PROVIDERS (see _make_providers); with no provider
+    configured the containers stay empty so plugins see an honest answer.
     Plugins inspect .inst_map / *_provider_insts before falling back to
-    get_provider_by_id; giving them real empty containers avoids handing out a
-    permissive _AnyCallable that fails isinstance / iteration checks.
+    get_provider_by_id; real containers avoid a permissive _AnyCallable that
+    fails isinstance / iteration checks.
     """
 
-    def __init__(self):
-        self.provider_insts: list = []
-        self.embedding_provider_insts: list = []
+    def __init__(self, chat=None, embedding=None):
+        self.provider_insts: list = list(chat or [])
+        self.embedding_provider_insts: list = list(embedding or [])
         self.rerank_provider_insts: list = []
         self.stt_provider_insts: list = []
         self.tts_provider_insts: list = []
         self.inst_map: dict = {}
+        for p in self.provider_insts + self.embedding_provider_insts:
+            self.inst_map[p.provider_id] = p
+
+
+class LLMResponse:
+    """Stand-in for astrbot.core.provider.entities.LLMResponse."""
+
+    def __init__(self, completion_text: str = "", role: str = "assistant",
+                 is_chunk: bool = False, raw_completion=None,
+                 result_chain=None, usage=None):
+        self.completion_text = completion_text or ""
+        self.role = role
+        self.is_chunk = is_chunk
+        self.raw_completion = raw_completion
+        self.result_chain = result_chain
+        self.usage = usage or {}
+        self.reasoning_content = ""
+        self.id = None
+        self.tools_calls = []
+
+    def __str__(self) -> str:
+        return self.completion_text
+
+
+class _ProviderMeta:
+    def __init__(self, pid: str, model: str, kind: str, provider_type: str):
+        self.id = pid
+        self.model = model
+        self.type = provider_type
+        self.provider_type = provider_type
+        self.kind = kind
+        self.probabilistic = True
+
+
+def _post_json(url: str, payload: dict, api_key: str = "", timeout: float = 120.0) -> dict:
+    import urllib.error
+    import urllib.request
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "replace")[:300]
+        except Exception:
+            pass
+        raise RuntimeError(f"provider HTTP {e.code}: {detail}") from e
+    except Exception as e:
+        raise RuntimeError(f"provider request failed: {type(e).__name__}: {e}") from e
+    try:
+        return json.loads(raw)
+    except Exception as e:
+        raise RuntimeError(f"provider returned non-JSON: {raw[:200]}") from e
+
+
+class Provider:
+    """Stand-in for astrbot.core.provider.provider.Provider backed by an
+    OpenAI-compatible HTTP endpoint (chat/completions + embeddings).
+
+    Configured via DSH_COMPAT_PROVIDERS, never implicitly: no env means no
+    provider and plugins keep their "no provider available" path.
+    """
+
+    def __init__(self, provider_config: dict | None = None, **_kw):
+        self.provider_config = dict(provider_config or {})
+
+    # -- metadata
+    def meta(self):
+        c = self.provider_config
+        return _ProviderMeta(str(c.get("id", "provider")), str(c.get("model", "")),
+                             str(c.get("kind", "chat")),
+                             str(c.get("type", "openai_chat_completion")))
+
+    @property
+    def provider_id(self) -> str:
+        return str(self.provider_config.get("id", "provider"))
+
+    @property
+    def model_name(self) -> str:
+        return str(self.provider_config.get("model", ""))
+
+    def _url(self, path: str) -> str:
+        base = str(self.provider_config.get("base_url", "")).rstrip("/")
+        if not base:
+            raise RuntimeError(f"provider {self.provider_id} has no base_url configured")
+        return f"{base}/{path}"
+
+    # -- chat
+    async def text_chat(self, prompt=None, session_id=None, contexts=None,
+                        system_prompt=None, image_urls=None, **kwargs) -> LLMResponse:
+        del session_id, image_urls, kwargs
+        messages: list[dict] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": str(system_prompt)})
+        for c in contexts or []:
+            if isinstance(c, dict) and c.get("role") in ("system", "user", "assistant"):
+                messages.append({"role": c["role"], "content": str(c.get("content") or "")})
+        if prompt is not None:
+            messages.append({"role": "user", "content": str(prompt)})
+        payload = {"model": self.model_name, "messages": messages, "stream": False}
+        data = await asyncio.to_thread(
+            _post_json, self._url("chat/completions"), payload,
+            str(self.provider_config.get("api_key", "")),
+            float(self.provider_config.get("timeout", 120.0)))
+        choices = data.get("choices") or []
+        text = ""
+        if choices:
+            msg = choices[0].get("message") or {}
+            text = msg.get("content") or choices[0].get("text") or ""
+        return LLMResponse(completion_text=text, raw_completion=data,
+                           usage=data.get("usage") or {})
+
+    async def text_chat_stream(self, prompt=None, session_id=None, contexts=None,
+                               system_prompt=None, **kwargs):
+        # Buffered one-shot delivered as a single chunk: plugins that accumulate
+        # chunk.completion_text behave the same as with a real stream.
+        resp = await self.text_chat(prompt=prompt, session_id=session_id,
+                                    contexts=contexts, system_prompt=system_prompt, **kwargs)
+        resp.is_chunk = True
+        yield resp
+
+    # -- embeddings
+    async def get_embeddings(self, texts) -> list[list[float]]:
+        if isinstance(texts, str):
+            texts = [texts]
+        payload = {"model": self.model_name, "input": [str(t) for t in texts]}
+        data = await asyncio.to_thread(
+            _post_json, self._url("embeddings"), payload,
+            str(self.provider_config.get("api_key", "")),
+            float(self.provider_config.get("timeout", 120.0)))
+        rows = data.get("data") or []
+        if rows and isinstance(rows[0], dict) and "index" in rows[0]:
+            rows = sorted(rows, key=lambda r: r.get("index", 0))
+        vectors = [list(map(float, r.get("embedding") or [])) for r in rows]
+        if len(vectors) != len(texts):
+            raise RuntimeError(
+                f"embedding provider returned {len(vectors)} vectors for {len(texts)} inputs")
+        if vectors and vectors[0]:
+            self.provider_config["_dim"] = len(vectors[0])
+        return vectors
+
+    async def get_embedding(self, text: str) -> list[float]:
+        return (await self.get_embeddings([text]))[0]
+
+    async def get_embeddings_batch(self, contents, batch_size=None, **_kw):
+        del batch_size, _kw
+        return await self.get_embeddings(contents)
+
+    def get_dim(self) -> int:
+        c = self.provider_config
+        dim = c.get("dim") or c.get("_dim")
+        if dim:
+            return int(dim)
+        try:
+            data = _post_json(self._url("embeddings"),
+                              {"model": self.model_name, "input": ["dimension probe"]},
+                              str(c.get("api_key", "")), float(c.get("timeout", 30.0)))
+            vec = ((data.get("data") or [{}])[0]).get("embedding") or []
+            dim = len(vec)
+        except Exception as e:
+            LOG.warning("provider %s: get_dim probe failed: %s", self.provider_id, e)
+            return 0
+        if dim:
+            c["_dim"] = int(dim)
+        return int(dim or 0)
+
+
+def _make_providers() -> tuple[list, list]:
+    """Build providers from the DSH_COMPAT_PROVIDERS env var (JSON array).
+
+    Entry: {"id": "...", "kind": "chat"|"embedding", "base_url": ".../v1",
+            "api_key": "...", "model": "...", "dim": 768}
+    Unset env -> no providers, preserving the previous honest-empty behaviour.
+    """
+    import os
+    raw = (os.environ.get("DSH_COMPAT_PROVIDERS") or "").strip()
+    if not raw:
+        return [], []
+    try:
+        entries = json.loads(raw)
+    except Exception as e:
+        LOG.warning("DSH_COMPAT_PROVIDERS is not valid JSON: %s", e)
+        return [], []
+    if isinstance(entries, dict):
+        entries = entries.get("providers") or []
+    chat, embed = [], []
+    for e in entries if isinstance(entries, list) else []:
+        if not isinstance(e, dict) or not e.get("base_url") or not e.get("model"):
+            LOG.warning("DSH_COMPAT_PROVIDERS entry ignored (needs base_url + model): %r", e)
+            continue
+        p = Provider(e)
+        if str(e.get("kind") or "chat").lower().startswith("embed"):
+            embed.append(p)
+        else:
+            chat.append(p)
+    return chat, embed
 
 
 class Context:
     def __init__(self, config: dict | None = None):
         self.config = config or {}
         self._llm_tools: list = []
-        self.provider_manager = _ProviderManager()
+        self._chat_providers, self._embedding_providers = _make_providers()
+        self.provider_manager = _ProviderManager(self._chat_providers, self._embedding_providers)
 
     def __getattr__(self, name: str):
         if name.startswith("__"):
@@ -143,11 +347,11 @@ class Context:
     def get_config(self) -> dict:
         return self.config
 
-    # Provider queries. AstrBot returns real lists / instances here; with no
-    # provider attached the honest answer is [] / None. Falling through to
-    # __getattr__ gave plugins an _AnyCallable and crashed on len() / [0].
+    # Provider queries. With DSH_COMPAT_PROVIDERS set these are real Provider
+    # objects; with it unset the honest answer is [] / None (never an
+    # _AnyCallable, which crashes plugins on len() / [0]).
     def get_all_providers(self) -> list:
-        return []
+        return list(self._chat_providers)
 
     def get_all_tts_providers(self) -> list:
         return []
@@ -156,19 +360,21 @@ class Context:
         return []
 
     def get_all_embedding_providers(self) -> list:
-        return []
+        return list(self._embedding_providers)
 
     def get_all_rerank_providers(self) -> list:
         return []
 
     def get_provider_by_id(self, provider_id=None, *a, **k):
-        return None
+        if provider_id is None:
+            return None
+        return self.provider_manager.inst_map.get(str(provider_id))
 
     def get_using_provider(self, umo=None, *a, **k):
-        return None
+        return self._chat_providers[0] if self._chat_providers else None
 
     async def get_using_provider_async(self, umo=None, *a, **k):
-        return None
+        return self.get_using_provider(umo)
 
 
 class _AnyCallable:
@@ -477,6 +683,8 @@ def _install_fake_astrbot() -> None:
 
     prov = _StubModule("astrbot.api.provider")
     prov.ProviderRequest = ProviderRequest
+    prov.Provider = Provider
+    prov.LLMResponse = LLMResponse
 
     comp = _StubModule("astrbot.api.message_components")
     comp.Plain = Plain
@@ -501,12 +709,14 @@ def _install_fake_astrbot() -> None:
         "StarTools": StarTools,
         "register": register,
         "FunctionTool": FunctionTool,
+        "Provider": Provider,
+        "LLMResponse": LLMResponse,
     }
     for k, v in exported.items():
         setattr(allmod, k, v)
     extra = ["BaseMessageComponent", "MessageChain", "At", "AtAll", "Image", "Reply",
              "Record", "Video", "File", "EventMessageType", "PermissionType",
-             "MessageType", "Provider", "LLMResponse", "FunctionTool", "AstrBotConfig",
+             "MessageType", "FunctionTool", "AstrBotConfig",
              "TextPart", "ImagePart", "ToolSet"]
     for name in extra:
         getattr(allmod, name)            # auto-creates the permissive stub class
@@ -530,6 +740,18 @@ def _install_fake_astrbot() -> None:
     core_msg.message_event_result = mer
     core.message = core_msg
 
+    # astrbot.core.provider.provider / .entities: plugins import Provider and
+    # LLMResponse from here and run isinstance checks against them, so they must
+    # be the same classes Context hands out.
+    core_prov = _StubModule("astrbot.core.provider")
+    cp_provider = _StubModule("astrbot.core.provider.provider")
+    cp_provider.Provider = Provider
+    cp_entities = _StubModule("astrbot.core.provider.entities")
+    cp_entities.LLMResponse = LLMResponse
+    core_prov.provider = cp_provider
+    core_prov.entities = cp_entities
+    core.provider = core_prov
+
     # astrbot.core.utils.astrbot_path: plugins call these to find their data dir.
     # Root it at the real AstrBot data dir so paths match what plugins expect.
     import os as _os
@@ -550,7 +772,7 @@ def _install_fake_astrbot() -> None:
     core.utils = utils
 
     for mod in (astrbot, api, ev, star, prov, comp, allmod, core, core_star, core_tools,
-                core_msg, mer, utils, apath):
+                core_msg, mer, core_prov, cp_provider, cp_entities, utils, apath):
         mod.__path__ = []          # make them packages, else astrbot.core fails
         sys.modules[mod.__name__] = mod
     if not any(isinstance(f, _AstrbotStubFinder) for f in sys.meta_path):
