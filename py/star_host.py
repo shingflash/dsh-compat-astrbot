@@ -221,9 +221,10 @@ logger = LOG
 
 class StarTools:
     @staticmethod
-    def get_data_dir(name: str = "") -> Path:
+    def get_data_dir(name: str = "", *, plugin_name: str = "", **_kw) -> Path:
         """Real AstrBot derives the plugin's data dir from the caller; most plugins
         just call get_data_dir() with no argument."""
+        name = name or plugin_name
         if not name:
             import inspect as _inspect
             for frame in _inspect.stack()[1:6]:
@@ -314,9 +315,20 @@ class _StubModule(types.ModuleType):
             # StarTools.get_data_dir(...) and friends: class-level use must work
             # both as a call and as an attribute chain (obj.method(...)).
             def __getattr__(cls, item):
+                # dunders must stay absent: stdlib/pydantic dataclasses probe
+                # __dataclass_fields__ and would iterate our stub.
+                if item.startswith("__"):
+                    raise AttributeError(item)
                 return _Permissive()
 
-        stub = _StubMeta(name, (), {"__init__": _init, "__getattr__": _getattr, "__call__": _call})
+            def __getitem__(cls, _item):
+                return cls
+
+        stub = _StubMeta(name, (), {
+            "__init__": _init, "__getattr__": _getattr, "__call__": _call,
+            # plugins subclass generics: FunctionTool[AstrAgentContext]
+            "__class_getitem__": classmethod(lambda cls, _item: cls),
+        })
         setattr(self, name, stub)
         return stub
 
@@ -411,7 +423,26 @@ def _install_fake_astrbot() -> None:
     core_star.star_tools = core_tools
     core.star = core_star
 
-    for mod in (astrbot, api, ev, star, prov, comp, allmod, core, core_star, core_tools):
+    # astrbot.core.utils.astrbot_path: plugins call these to find their data dir.
+    # Root it at the real AstrBot data dir so paths match what plugins expect.
+    import os as _os
+    _data = Path(_os.environ.get("ASTRBOT_DATA_DIR") or (Path.home() / "data"))
+    utils = _StubModule("astrbot.core.utils")
+    apath = types.ModuleType("astrbot.core.utils.astrbot_path")
+    apath.get_astrbot_path = lambda: str(_data.parent)
+    apath.get_astrbot_root = lambda: str(_data.parent)
+    apath.get_astrbot_data_path = lambda: str(_data)
+    apath.get_astrbot_config_path = lambda: str(_data / "config")
+    apath.get_astrbot_plugin_path = lambda: str(_data / "plugins")
+    apath.get_astrbot_plugin_data_path = lambda: str(_data / "plugin_data")
+    apath.get_astrbot_temp_path = lambda: str(_data / "temp")
+    apath.get_astrbot_workspaces_path = lambda: str(_data / "workspaces")
+    apath.get_astrbot_skills_path = lambda: str(_data / "skills")
+    apath.get_astrbot_backups_path = lambda: str(_data / "backups")
+    utils.astrbot_path = apath
+    core.utils = utils
+
+    for mod in (astrbot, api, ev, star, prov, comp, allmod, core, core_star, core_tools, utils, apath):
         mod.__path__ = []          # make them packages, else astrbot.core fails
         sys.modules[mod.__name__] = mod
     if not any(isinstance(f, _AstrbotStubFinder) for f in sys.meta_path):
@@ -570,7 +601,7 @@ async def main_async(args) -> int:
     cfg = {}
     if args.config:
         try:
-            cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+            cfg = json.loads(Path(args.config).read_text(encoding="utf-8-sig"))
         except Exception as e:
             write_frame({"event": "fatal", "error": f"cannot read config: {e}"})
             return 2
