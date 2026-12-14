@@ -520,6 +520,36 @@ def load_plugin(plugin_dir: str, config: dict) -> Star:
     raise RuntimeError("main.py defines no Star subclass")
 
 
+# Tools registered through ctx.add_llm_tools() in __init__ (FunctionTool
+# instances) live here so the JSON frames only carry serialisable metadata.
+_CTX_TOOLS: dict[str, object] = {}
+
+
+class _ToolContext:
+    """Permissive stand-in for AstrBot's ContextWrapper[AstrAgentContext]."""
+
+    def __init__(self):
+        self.context = _AnyCallable()
+        self.event = AstrMessageEvent(admin=True)
+        self.conversation = None
+
+    def __getattr__(self, name: str):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return _AnyCallable()
+
+
+def _ctx_tool_meta(tool) -> dict:
+    name = str(getattr(tool, "name", "") or "") or type(tool).__name__
+    desc = str(getattr(tool, "description", "") or "")
+    params = getattr(tool, "parameters", None)
+    meta = {"name": name, "attr": None, "source": "context",
+            "description": desc.split("\n\n")[0][:400]}
+    if isinstance(params, dict):
+        meta["parameters"] = params
+    return meta
+
+
 def collect(inst: Star) -> dict:
     commands, tools, hooks = [], [], []
     seen: set[str] = set()
@@ -533,9 +563,24 @@ def collect(inst: Star) -> dict:
             if hasattr(fn, "__astrbot_tool__"):
                 doc = inspect.getdoc(fn) or ""
                 tools.append({"name": fn.__astrbot_tool__, "attr": attr,
+                              "source": "decorator",
                               "description": doc.split("\n\n")[0][:400]})
             if hasattr(fn, "__astrbot_hook__"):
                 hooks.append({"name": fn.__astrbot_hook__, "attr": attr})
+    # FunctionTool instances registered via self.context.add_llm_tools(...)
+    ctx = getattr(inst, "context", None)
+    names = {t["name"] for t in tools}
+    for tool in getattr(ctx, "_llm_tools", None) or []:
+        try:
+            meta = _ctx_tool_meta(tool)
+        except Exception as e:          # a broken tool must not hide the good ones
+            LOG.debug("skipping ctx tool: %s", e)
+            continue
+        if meta["name"] in names:
+            continue
+        names.add(meta["name"])
+        _CTX_TOOLS[meta["name"]] = tool
+        tools.append(meta)
     return {"commands": commands, "tools": tools, "hooks": hooks}
 
 
@@ -579,6 +624,42 @@ async def call_tool(inst: Star, attr: str, tool_name: str, args: dict) -> str:
     if "event" in params:
         kwargs["event"] = event
     return _to_text(await _consume(fn(**kwargs)))
+
+
+async def call_ctx_tool(name: str, args: dict) -> str:
+    """Invoke a FunctionTool instance registered through ctx.add_llm_tools().
+
+    AstrBot tools expose `async def call(self, context, **kwargs)` with either
+    named parameters or **kwargs, so the accepted kwargs are filtered against
+    the signature and a permissive context wrapper is passed positionally."""
+    tool = _CTX_TOOLS.get(name)
+    if tool is None:
+        raise KeyError(f"no such tool: {name}")
+    fn = None
+    for cand in ("call", "run", "handler", "func", "__call__"):
+        fn = getattr(tool, cand, None)
+        if callable(fn):
+            break
+    if fn is None:
+        raise RuntimeError(f"tool {name} has no callable entry")
+    kwargs = dict(args or {})
+    pos = []
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None:
+        plist = list(sig.parameters.values())
+        accepts_kwargs = any(p.kind is p.VAR_KEYWORD for p in plist)
+        if plist and plist[0].name in ("context", "ctx", "run_context") \
+                and plist[0].name not in kwargs:
+            pos.append(_ToolContext())
+            plist = plist[1:]
+        if not accepts_kwargs:
+            allowed = {p.name for p in plist
+                       if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
+            kwargs = {k: v for k, v in kwargs.items() if k in allowed}
+    return _to_text(await _consume(fn(*pos, **kwargs)))
 
 
 async def call_hook(inst: Star, attr: str, text: str, system_prompt: str) -> str:
@@ -643,8 +724,12 @@ async def main_async(args) -> int:
                 target = next((t for t in info["tools"] if t["name"] == params.get("name")), None)
                 if not target:
                     raise KeyError(f"no such tool: {params.get('name')}")
-                result = await call_tool(inst, target["attr"], params.get("name"),
-                                         params.get("args") or {})
+                if target.get("attr"):
+                    result = await call_tool(inst, target["attr"], params.get("name"),
+                                             params.get("args") or {})
+                else:
+                    result = await call_ctx_tool(params.get("name"),
+                                                 params.get("args") or {})
             elif method == "hook":
                 if not info["hooks"]:
                     raise KeyError("plugin defines no on_llm_request")
