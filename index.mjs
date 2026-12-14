@@ -29,6 +29,7 @@ const pluginDir = arg('--plugin')
 const configPath = arg('--config') || ''
 const probe = has('--probe')
 const rpc = has('--rpc')
+const init = has('--init')
 const debug = has('--debug')
 
 if (!pluginDir) {
@@ -70,6 +71,10 @@ if (debug) process.stderr.write(`[index] python = ${py.cmd} ${py.args.join(' ')}
 
 const pyArgs = [...py.args, HOST_PY, '--plugin', resolve(pluginDir)]
 if (configPath) pyArgs.push('--config', resolve(configPath))
+if (init) {
+  pyArgs.push('--init')
+  if (arg('--init-timeout')) pyArgs.push('--init-timeout', arg('--init-timeout'))
+}
 
 const child = spawn(py.cmd, pyArgs, { stdio: ['pipe', 'pipe', 'pipe'] })
 
@@ -95,6 +100,13 @@ function fail(msg) {
 rl.on('line', (line) => {
   let msg
   try { msg = JSON.parse(line) } catch { return }
+  if (msg.event === 'init') {
+    if (probe) {
+      console.log(`init: ran=${msg.ran} tools ${msg.tools_before} -> ${msg.tools_after}` +
+        (msg.error ? ` error=${msg.error}` : ''))
+    }
+    return
+  }
   if (msg.event === 'ready') {
     ready = msg
     if (probe) {
@@ -103,6 +115,8 @@ rl.on('line', (line) => {
       console.log(`tools: ${(msg.tools || []).join(', ') || '-'}`)
       console.log(`hooks: ${(msg.hooks || []).join(', ') || '-'}`)
       child.stdin.write(JSON.stringify({ id: 0, method: 'shutdown' }) + '\n')
+      // an initialized plugin may hold background tasks; don't wait forever
+      setTimeout(() => { try { child.kill() } catch {} }, 2000).unref()
       return
     }
     if (!rpc) {

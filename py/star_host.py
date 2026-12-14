@@ -688,6 +688,38 @@ async def main_async(args) -> int:
             return 2
     try:
         inst = load_plugin(args.plugin, cfg)
+        if getattr(args, "init", False):
+            # opt-in only: probe stays side-effect free unless --init is passed.
+            timeout = float(getattr(args, "init_timeout", 30.0))
+            before = len(collect(inst)["tools"])
+            holder = None
+            for cls in type(inst).__mro__:
+                if "initialize" in vars(cls):
+                    holder = getattr(inst, "initialize")
+                    break
+            err = None
+            if holder is not None:
+                try:
+                    await asyncio.wait_for(_consume(holder()), timeout=timeout)
+                except Exception as e:
+                    err = f"{type(e).__name__}: {e}"
+            # Plugins like livingmemory start a background init task in __init__;
+            # give those tasks a bounded chance to register their tools.
+            cur = asyncio.current_task()
+            loop_ = asyncio.get_running_loop()
+            deadline = loop_.time() + timeout
+            while loop_.time() < deadline:
+                bg = [t for t in asyncio.all_tasks() if t is not cur and not t.done()]
+                if not bg:
+                    break
+                if len(collect(inst)["tools"]) != before:
+                    await asyncio.sleep(0.2)
+                    break
+                await asyncio.sleep(0.2)
+            after = len(collect(inst)["tools"])
+            write_frame({"event": "init", "ran": holder is not None,
+                         "tools_before": before, "tools_after": after,
+                         "error": err})
         info = collect(inst)
     except Exception as e:
         write_frame({"event": "fatal", "error": f"{type(e).__name__}: {e}"})
@@ -751,6 +783,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--plugin", required=True)
     ap.add_argument("--config", default="")
+    ap.add_argument("--init", action="store_true",
+                    help="call plugin.initialize() once before probing (opt-in)")
+    ap.add_argument("--init-timeout", type=float, default=30.0)
     args = ap.parse_args()
     try:
         return asyncio.run(main_async(args))
