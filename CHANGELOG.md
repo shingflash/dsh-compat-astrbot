@@ -3,6 +3,13 @@
 ## Unreleased
 
 - README rewritten as bilingual (English + 中文) with badges and a sectioned layout
+- star_host: real provider shim — `Provider` / `LLMResponse` backed by any
+  OpenAI-compatible endpoint (chat/completions + embeddings), configured via the
+  `DSH_COMPAT_PROVIDERS` env var (JSON array of `{id, kind, base_url, api_key,
+  model, dim}`). Unset env keeps the previous honest-empty behaviour. Context
+  now returns these instances from `get_all_providers`,
+  `get_all_embedding_providers`, `get_provider_by_id`, `get_using_provider(_async)`;
+  `astrbot.core.provider.provider` / `.entities` expose the same classes.
 
 ## 1.0.2
 
